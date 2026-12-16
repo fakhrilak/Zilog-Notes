@@ -20,6 +20,9 @@ import {
   EyeOff,
   ChevronRight,
   FolderInput,
+  Share2,
+  Copy,
+  Clock,
 } from "lucide-react";
 import { NoteEditor } from "./components/Editor";
 import {
@@ -43,12 +46,14 @@ const DEFAULT_APPEARANCE: ReaderAppearance = {
 
 const DEFAULT_WEBDAV: WebDavSettings = {
   base_url: "https://zilog-cloud.zilog.zil/dav",
+  public_url: "",
   username: "fakhril",
   password: "",
   root_folder: ".zilog-notes",
   allow_insecure: true,
   save_local: true,
   save_webdav: true,
+  apple_notes_migrated: false,
   credential_aliases: [
     { id: "sample-alias-1", alias: "{{SERVER_IP_01}}", secret: "10.254.201.21" },
   ],
@@ -202,6 +207,7 @@ export function App() {
         ...DEFAULT_WEBDAV,
         ...parsed,
         root_folder: normRoot,
+        apple_notes_migrated: Boolean(parsed.apple_notes_migrated),
         credential_aliases: Array.isArray(parsed.credential_aliases)
           ? parsed.credential_aliases
           : DEFAULT_WEBDAV.credential_aliases,
@@ -247,6 +253,15 @@ export function App() {
     y: number;
   } | null>(null);
   const [showMoveSubmenu, setShowMoveSubmenu] = useState<boolean>(false);
+  const [shareModalNote, setShareModalNote] = useState<NoteItem | null>(null);
+  const [shareExpiration, setShareExpiration] = useState<string>("86400");
+  const [shareUseMasked, setShareUseMasked] = useState<boolean>(true);
+  const [isSharingBlog, setIsSharingBlog] = useState<boolean>(false);
+  const [sharedUrlResult, setSharedUrlResult] = useState<{
+    url: string;
+    expires_at: string | null;
+  } | null>(null);
+  const [shareError, setShareError] = useState<string | null>(null);
   const dragStartRef = useRef<{
     noteId: string;
     title: string;
@@ -260,7 +275,8 @@ export function App() {
     text: string;
   } | null>(null);
 
-  const saveTimeoutRef = useRef<number | null>(null);
+  const saveTimeoutsRef = useRef<Map<string, number>>(new Map());
+  const storageQuotaWarnedRef = useRef<boolean>(false);
 
   useEffect(() => {
     const app = webdavConfig.appearance || DEFAULT_APPEARANCE;
@@ -352,11 +368,25 @@ export function App() {
     if (webdavConfig.save_local || !isWebDavConnected) {
       try {
         localStorage.setItem(STORAGE_NOTES_KEY, JSON.stringify(notes));
+        storageQuotaWarnedRef.current = false;
       } catch (e) {
         console.error("Failed caching notes:", e);
+        if (!storageQuotaWarnedRef.current) {
+          storageQuotaWarnedRef.current = true;
+          showBanner(
+            "error",
+            "Local cache quota exceeded (likely large inline images). Connect WebDAV to store assets safely."
+          );
+        }
       }
     }
   }, [notes, webdavConfig.save_local, isWebDavConnected]);
+
+  const buildWebdavNotePath = (rootFolder: string, folder: string, id: string, prefix = "") => {
+    const cleanRoot = rootFolder.replace(/^\/+|\/+$/g, "");
+    const cleanFolder = (folder || "Notes").trim().replace(/^\/+|\/+$/g, "").replace(/ /g, "-") || "Notes";
+    return prefix ? `${cleanRoot}/${prefix}/${cleanFolder}/${id}.md` : `${cleanRoot}/${cleanFolder}/${id}.md`;
+  };
 
   const showBanner = (type: "success" | "error", text: string) => {
     setStatusBanner({ type, text });
@@ -374,20 +404,23 @@ export function App() {
       const existing = seen.get(normKey);
       if (!existing) {
         seen.set(normKey, item);
-      } else if (item.account_type === "On My Mac") {
-        // Selalu menangkan data segar dari On My Mac atas cache WebDAV lama
-        seen.set(normKey, { ...existing, ...item, id: existing.id });
       }
     }
     return Array.from(seen.values());
   };
 
-  const refreshLocalAppleNotes = async (silent = true, webdavReady = isWebDavConnected) => {
+  const refreshLocalAppleNotes = async (
+    silent = true,
+    webdavReady = isWebDavConnected,
+    preImported?: ImportedAppleNote[]
+  ) => {
     setIsSyncingApple(true);
     try {
-      const imported = await invoke<ImportedAppleNote[]>("load_apple_notes_on_startup", {
-        syncOnMyMacToWebdav: webdavConfig.save_webdav && webdavReady,
-      });
+      const imported =
+        preImported ??
+        (await invoke<ImportedAppleNote[]>("load_apple_notes_on_startup", {
+          syncOnMyMacToWebdav: webdavConfig.save_webdav && webdavReady,
+        }));
 
       if (!Array.isArray(imported) || imported.length === 0) {
         if (!silent) {
@@ -432,14 +465,8 @@ export function App() {
           const existing = existingMap.get(lookupKey);
 
           if (existing) {
-            importedMapped.push({
-              ...existing,
-              account_type: accType,
-              snippet: safeSnippet || existing.snippet,
-              content_html: safeBody,
-              tags: safeTags,
-              updated_at: item.updated_at || existing.updated_at,
-            });
+            // Preserve existing (potentially edited) note content; never overwrite on re-import
+            importedMapped.push(existing);
           } else {
             const id = crypto.randomUUID();
             importedMapped.push({
@@ -451,7 +478,12 @@ export function App() {
               tags: safeTags,
               content_html: safeBody,
               updated_at: item.updated_at || new Date().toISOString(),
-              webdav_path: `${webdavConfig.root_folder}/On-My-Mac/${safeFolder}/${id}.md`,
+              webdav_path: buildWebdavNotePath(
+                webdavConfig.root_folder,
+                safeFolder,
+                id,
+                accType === "On My Mac" ? "On-My-Mac" : ""
+              ),
               pending_webdav_sync:
                 accType === "On My Mac" && webdavConfig.save_webdav && !webdavReady,
             });
@@ -463,6 +495,13 @@ export function App() {
           ...importedMapped,
         ]);
         return combined.length > 0 ? combined : safePrev;
+      });
+
+      setWebdavConfig((prevCfg) => {
+        if (prevCfg.apple_notes_migrated) return prevCfg;
+        const nextCfg = { ...prevCfg, apple_notes_migrated: true };
+        localStorage.setItem(STORAGE_WEBDAV_KEY, JSON.stringify(nextCfg));
+        return nextCfg;
       });
 
       if (!silent) {
@@ -485,7 +524,9 @@ export function App() {
       if (webdavConfig.base_url && webdavConfig.password && webdavConfig.save_webdav) {
         connected = await handleConnectWebDav(webdavConfig, true);
       }
-      await refreshLocalAppleNotes(true, connected);
+      if (!webdavConfig.apple_notes_migrated) {
+        await refreshLocalAppleNotes(true, connected);
+      }
     };
     initStartup();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -503,6 +544,7 @@ export function App() {
       })(),
       save_local: cfg.save_local ?? true,
       save_webdav: cfg.save_webdav ?? true,
+      apple_notes_migrated: cfg.apple_notes_migrated ?? false,
       credential_aliases: cfg.credential_aliases || [],
       appearance: cfg.appearance || DEFAULT_APPEARANCE,
     };
@@ -534,13 +576,15 @@ export function App() {
       setIsWebDavConnected(true);
 
       const pendingLocal = notes.filter(
-        (n) => n && n.pending_webdav_sync && n.account_type !== "iCloud"
+        (n) => n && n.pending_webdav_sync
       );
+      const syncedPendingIds = new Set<string>();
       for (const pNote of pendingLocal) {
         try {
           await invoke("save_note_to_webdav", {
             note: { ...pNote, title: (pNote.title || "").trim() || "Untitled Note" },
           });
+          syncedPendingIds.add(pNote.id);
         } catch (e) {
           console.error("Failed syncing pending note:", e);
         }
@@ -549,7 +593,11 @@ export function App() {
       const remoteNotes = await invoke<NoteItem[]>("load_notes_from_webdav");
       setNotes((prev) => {
         const safePrev = Array.isArray(prev) ? prev.filter((n) => n && typeof n === "object") : [];
-        const cleanedPrev = safePrev.map((n) => ({ ...n, pending_webdav_sync: false }));
+        const cleanedPrev = safePrev.map((n) =>
+          !n.pending_webdav_sync || syncedPendingIds.has(n.id)
+            ? { ...n, pending_webdav_sync: false }
+            : n
+        );
         const safeRemote = Array.isArray(remoteNotes)
           ? remoteNotes.filter((r) => r && typeof r === "object")
           : [];
@@ -603,7 +651,7 @@ export function App() {
         return;
       }
 
-      await refreshLocalAppleNotes(false, isWebDavConnected);
+      await refreshLocalAppleNotes(false, isWebDavConnected, imported);
       setIsSettingsOpen(false);
     } catch (err) {
       showBanner("error", String(err));
@@ -756,7 +804,7 @@ export function App() {
       tags: selectedTag ? [selectedTag] : [],
       content_html: "<p></p>",
       updated_at: new Date().toISOString(),
-      webdav_path: `${webdavConfig.root_folder}/${folder}/${id}.md`,
+      webdav_path: buildWebdavNotePath(webdavConfig.root_folder, folder, id),
       pending_webdav_sync: shouldSyncWebdav && !isWebDavConnected,
     };
 
@@ -791,7 +839,7 @@ export function App() {
           ...n,
           folder: cleanTarget,
           updated_at: new Date().toISOString(),
-          webdav_path: `${webdavConfig.root_folder}/${cleanTarget}/${n.id}.md`,
+          webdav_path: buildWebdavNotePath(webdavConfig.root_folder, cleanTarget, n.id),
           pending_webdav_sync: webdavConfig.save_webdav && !isWebDavConnected,
         };
         return movedNote;
@@ -803,8 +851,7 @@ export function App() {
 
     if (
       webdavConfig.save_webdav &&
-      isWebDavConnected &&
-      (movedNote as NoteItem).account_type !== "iCloud"
+      isWebDavConnected
     ) {
       try {
         if (oldWebdavPath) {
@@ -814,6 +861,57 @@ export function App() {
       } catch (e) {
         console.error("Failed moving note on WebDAV:", e);
       }
+    }
+  };
+
+  const openShareModal = (note: NoteItem) => {
+    setShareModalNote(note);
+    setShareExpiration("86400");
+    setShareUseMasked(true);
+    setSharedUrlResult(null);
+    setShareError(null);
+  };
+
+  const handlePublishShare = async () => {
+    if (!shareModalNote) return;
+    if (!webdavConfig.base_url.trim() || !webdavConfig.username.trim() || !webdavConfig.password) {
+      setShareError("Please configure your Zilog Cloud URL, Username, and Password in Settings first.");
+      return;
+    }
+    setIsSharingBlog(true);
+    setShareError(null);
+    try {
+      const cleanPublic = (webdavConfig.public_url || "").trim().replace(/\/+$/, "");
+
+      const titleToSend = shareUseMasked
+        ? maskSecretsForPreview(shareModalNote.title, webdavConfig.credential_aliases)
+        : shareModalNote.title;
+      const htmlToSend = shareUseMasked
+        ? maskSecretsForPreview(shareModalNote.content_html, webdavConfig.credential_aliases)
+        : shareModalNote.content_html;
+      const expiresInSeconds = shareExpiration === "never" ? null : Number(shareExpiration);
+
+      const res = await invoke<{ id: string; url: string; expires_at: string | null }>(
+        "share_note_to_blog",
+        {
+          baseUrl: webdavConfig.base_url,
+          username: webdavConfig.username,
+          password: webdavConfig.password,
+          allowInsecure: webdavConfig.allow_insecure,
+          title: titleToSend,
+          folder: shareModalNote.folder || "Notes",
+          tags: Array.isArray(shareModalNote.tags) ? shareModalNote.tags : [],
+          contentHtml: htmlToSend,
+          expiresInSeconds,
+        }
+      );
+      const finalUrl = cleanPublic ? `${cleanPublic}/blog/${res.id}` : res.url;
+      setSharedUrlResult({ url: finalUrl, expires_at: res.expires_at });
+      showBanner("success", "Note published to Zilog Blog!");
+    } catch (err) {
+      setShareError(String(err));
+    } finally {
+      setIsSharingBlog(false);
     }
   };
 
@@ -831,7 +929,7 @@ export function App() {
       folder: targetFolder,
       account_type: shouldSyncWebdav ? "WebDAV" : "Local",
       updated_at: new Date().toISOString(),
-      webdav_path: `${webdavConfig.root_folder}/${targetFolder}/${id}.md`,
+      webdav_path: buildWebdavNotePath(webdavConfig.root_folder, targetFolder, id),
       pending_webdav_sync: shouldSyncWebdav && !isWebDavConnected,
     };
 
@@ -863,7 +961,7 @@ export function App() {
       return next;
     });
 
-    if (isWebDavConnected && target?.webdav_path && target.account_type !== "iCloud") {
+    if (isWebDavConnected && target?.webdav_path) {
       try {
         await invoke("delete_note_from_webdav", { relPath: target.webdav_path });
       } catch (err) {
@@ -897,7 +995,7 @@ export function App() {
           tags: uniqueTags,
           content_html: contentHtml,
           updated_at: new Date().toISOString(),
-          pending_webdav_sync: n.account_type !== "iCloud" && isOfflinePending,
+          pending_webdav_sync: isOfflinePending,
         };
         return updatedNoteObj;
       })
@@ -906,17 +1004,18 @@ export function App() {
     if (
       webdavConfig.save_webdav &&
       isWebDavConnected &&
-      updatedNoteObj &&
-      (updatedNoteObj as NoteItem).account_type !== "iCloud"
+      updatedNoteObj
     ) {
-      if (saveTimeoutRef.current) {
-        window.clearTimeout(saveTimeoutRef.current);
+      const existingTimeout = saveTimeoutsRef.current.get(id);
+      if (existingTimeout) {
+        window.clearTimeout(existingTimeout);
       }
       const noteToSync: NoteItem = {
         ...(updatedNoteObj as NoteItem),
         title: String((updatedNoteObj as NoteItem).title || "").trim() || "Untitled Note",
       };
-      saveTimeoutRef.current = window.setTimeout(async () => {
+      const timeoutId = window.setTimeout(async () => {
+        saveTimeoutsRef.current.delete(id);
         setIsSavingWebDav(true);
         try {
           await invoke("save_note_to_webdav", { note: noteToSync });
@@ -926,6 +1025,7 @@ export function App() {
           setIsSavingWebDav(false);
         }
       }, 1000);
+      saveTimeoutsRef.current.set(id, timeoutId);
     }
   };
 
@@ -1417,6 +1517,18 @@ export function App() {
 
             {/* Right Search & Publish Preview */}
             <div className="flex items-center gap-2 z-10">
+              {activeNote && (
+                <button
+                  type="button"
+                  onClick={() => openShareModal(activeNote)}
+                  title="Share Note to Zilog Blog"
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-[#FF4F5E]/15 text-[#FF4F5E] hover:bg-[#FF4F5E] hover:text-white transition-colors cursor-pointer"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>Share</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setIsPreviewMasked((v) => !v)}
@@ -1620,7 +1732,7 @@ export function App() {
                   </div>
 
                   <div>
-                    <label className="block text-neutral-400 mb-1">WebDAV URL</label>
+                    <label className="block text-neutral-400 mb-1">WebDAV URL (Internal)</label>
                     <input
                       type="text"
                       autoCapitalize="none"
@@ -1630,6 +1742,24 @@ export function App() {
                       onChange={(e) =>
                         setWebdavConfig({ ...webdavConfig, base_url: e.target.value })
                       }
+                      className="w-full bg-[#1C1C1E] border border-white/10 rounded-lg px-3 py-2 text-neutral-100 focus:outline-none focus:border-[#FF4F5E] select-text"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-neutral-400 mb-1">
+                      Public / Cloudflare URL (optional, for Share links)
+                    </label>
+                    <input
+                      type="text"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      value={webdavConfig.public_url || ""}
+                      onChange={(e) =>
+                        setWebdavConfig({ ...webdavConfig, public_url: e.target.value })
+                      }
+                      placeholder="https://cloud.yourdomain.com"
                       className="w-full bg-[#1C1C1E] border border-white/10 rounded-lg px-3 py-2 text-neutral-100 focus:outline-none focus:border-[#FF4F5E] select-text"
                     />
                   </div>
@@ -1693,24 +1823,51 @@ export function App() {
                     Allow self-signed TLS certificate
                   </label>
 
-                  <div className="pt-3 border-t border-white/10 flex items-center justify-between">
-                    <div>
-                      <div className="text-neutral-200 font-medium">Apple Notes Re-Import</div>
-                      <div className="text-[11px] text-neutral-500">
-                        Sync On My Mac notes to WebDAV
+                  <div className="pt-3 border-t border-white/10 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <div className="text-neutral-200 font-medium flex items-center gap-2">
+                          Apple Notes Migration
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded ${
+                              webdavConfig.apple_notes_migrated
+                                ? "bg-emerald-500/15 text-emerald-400"
+                                : "bg-amber-500/15 text-amber-400"
+                            }`}
+                          >
+                            {webdavConfig.apple_notes_migrated ? "Migrated" : "Pending"}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-neutral-500">
+                          One-time import on first launch; manual import adds missing notes only
+                        </div>
                       </div>
+                      <button
+                        type="button"
+                        onClick={handleSyncAppleNotes}
+                        disabled={isSyncingApple}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#3A3A3D] hover:bg-[#48484C] text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${isSyncingApple ? "animate-spin" : ""}`}
+                        />
+                        {isSyncingApple ? "Syncing..." : "Re-Import"}
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleSyncAppleNotes}
-                      disabled={isSyncingApple}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#3A3A3D] hover:bg-[#48484C] text-white text-xs font-medium cursor-pointer disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`w-3.5 h-3.5 ${isSyncingApple ? "animate-spin" : ""}`}
+                    <label className="flex items-center gap-2 text-neutral-400 cursor-pointer text-[11px]">
+                      <input
+                        type="checkbox"
+                        checked={webdavConfig.apple_notes_migrated}
+                        onChange={(e) =>
+                          setWebdavConfig({
+                            ...webdavConfig,
+                            apple_notes_migrated: e.target.checked,
+                          })
+                        }
+                        className="accent-[#FF4F5E]"
                       />
-                      {isSyncingApple ? "Syncing..." : "Re-Import"}
-                    </button>
+                      Skip automatic Apple Notes import on startup (already migrated)
+                    </label>
                   </div>
 
                   <div className="flex justify-end gap-2 pt-2">
@@ -2009,6 +2166,18 @@ export function App() {
                 <span>Duplicate Note</span>
               </button>
 
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null);
+                  openShareModal(targetNote);
+                }}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-[#FF4F5E] hover:text-white transition-colors cursor-pointer text-left"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Share to Blog...</span>
+              </button>
+
               <div className="my-1 border-t border-white/10" />
 
               <div
@@ -2089,6 +2258,133 @@ export function App() {
             </div>
           );
         })()}
+        {/* SHARE TO BLOG MODAL */}
+        {shareModalNote && (
+          <div
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setShareModalNote(null);
+            }}
+            className="fixed inset-0 z-[95] flex items-center justify-center bg-black/65 backdrop-blur-sm"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md bg-[#262628] border border-white/10 rounded-2xl p-6 shadow-2xl"
+            >
+              <div className="flex items-center justify-between mb-4">
+                <h3 className="text-[15px] font-semibold text-white flex items-center gap-2">
+                  <Share2 className="w-4 h-4 text-[#FF4F5E]" />
+                  Share to Zilog Blog
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setShareModalNote(null)}
+                  className="text-neutral-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="text-xs text-neutral-400 mb-4 truncate">
+                Note: <span className="text-neutral-100 font-medium">{shareModalNote.title}</span>
+              </div>
+
+              {shareError && (
+                <div className="mb-3 px-3 py-2 rounded-lg bg-red-500/15 border border-red-500/30 text-xs text-red-300">
+                  {shareError}
+                </div>
+              )}
+
+              {!sharedUrlResult ? (
+                <div className="space-y-4">
+                  <div>
+                    <label className="block text-xs text-neutral-400 mb-1.5 flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5" />
+                      Link Expiration
+                    </label>
+                    <select
+                      value={shareExpiration}
+                      onChange={(e) => setShareExpiration(e.target.value)}
+                      className="w-full bg-[#1C1C1E] border border-white/10 rounded-lg px-3 py-2 text-xs text-neutral-100 focus:outline-none focus:border-[#FF4F5E]"
+                    >
+                      <option value="3600">1 Hour</option>
+                      <option value="86400">24 Hours (1 Day)</option>
+                      <option value="604800">7 Days</option>
+                      <option value="2592000">30 Days</option>
+                      <option value="never">Never (Permanent)</option>
+                    </select>
+                  </div>
+
+                  <label className="flex items-center gap-2 text-xs text-neutral-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={shareUseMasked}
+                      onChange={(e) => setShareUseMasked(e.target.checked)}
+                      className="accent-[#FF4F5E]"
+                    />
+                    Mask Credential Aliases before publishing
+                  </label>
+
+                  <div className="flex items-center justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setShareModalNote(null)}
+                      className="px-3.5 py-2 rounded-lg text-xs text-neutral-400 hover:text-white cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSharingBlog}
+                      onClick={handlePublishShare}
+                      className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#FF4F5E] hover:bg-[#ff3647] text-white cursor-pointer disabled:opacity-50"
+                    >
+                      {isSharingBlog ? "Publishing..." : "Publish & Generate URL"}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="text-xs text-emerald-300 font-medium">
+                    Shareable URL ready!
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={sharedUrlResult.url}
+                      className="flex-1 bg-[#1C1C1E] border border-white/10 rounded-lg px-3 py-2 text-xs text-neutral-100 select-all"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(sharedUrlResult.url);
+                        showBanner("success", "Share URL copied!");
+                      }}
+                      className="px-3 py-2 rounded-lg text-xs font-semibold bg-[#FF4F5E] hover:bg-[#ff3647] text-white flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      Copy
+                    </button>
+                  </div>
+                  <div className="text-[11px] text-neutral-400">
+                    {sharedUrlResult.expires_at
+                      ? `Expires at: ${new Date(sharedUrlResult.expires_at).toLocaleString()}`
+                      : "Expiration: Permanent (Never expires)"}
+                  </div>
+                  <div className="flex justify-end pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setShareModalNote(null)}
+                      className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#3A3A3D] hover:bg-[#48484C] text-white cursor-pointer"
+                    >
+                      Done
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
     </AppErrorBoundary>
   );

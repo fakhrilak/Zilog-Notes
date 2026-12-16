@@ -47,20 +47,33 @@ fn parse_markdown_note(raw: &str, fallback_path: &str, fallback_folder: &str) ->
             body = rest.trim_start().to_string();
             for line in fm.lines() {
                 if let Some(v) = line.strip_prefix("id:") {
-                    id = v.trim().trim_matches('"').to_string();
+                    let raw_val = v.trim();
+                    id = serde_json::from_str::<String>(raw_val)
+                        .unwrap_or_else(|_| raw_val.trim_matches('"').to_string());
                 } else if let Some(v) = line.strip_prefix("title:") {
-                    title = v.trim().trim_matches('"').replace("\\\"", "\"");
+                    let raw_val = v.trim();
+                    title = serde_json::from_str::<String>(raw_val)
+                        .unwrap_or_else(|_| raw_val.trim_matches('"').replace("\\\"", "\""));
                 } else if let Some(v) = line.strip_prefix("folder:") {
-                    folder = v.trim().trim_matches('"').to_string();
+                    let raw_val = v.trim();
+                    folder = serde_json::from_str::<String>(raw_val)
+                        .unwrap_or_else(|_| raw_val.trim_matches('"').to_string());
                 } else if let Some(v) = line.strip_prefix("updated_at:") {
-                    updated_at = v.trim().trim_matches('"').to_string();
+                    let raw_val = v.trim();
+                    updated_at = serde_json::from_str::<String>(raw_val)
+                        .unwrap_or_else(|_| raw_val.trim_matches('"').to_string());
                 } else if let Some(v) = line.strip_prefix("tags:") {
-                    let clean = v.trim().trim_start_matches('[').trim_end_matches(']');
-                    tags = clean
-                        .split(',')
-                        .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
+                    let raw_val = v.trim();
+                    if let Ok(parsed_tags) = serde_json::from_str::<Vec<String>>(raw_val) {
+                        tags = parsed_tags.into_iter().filter(|s| !s.is_empty()).collect();
+                    } else {
+                        let clean = raw_val.trim_start_matches('[').trim_end_matches(']');
+                        tags = clean
+                            .split(',')
+                            .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
                 }
             }
         }
@@ -220,19 +233,34 @@ async fn save_note_to_webdav(
     let mut cache = HashSet::new();
     let folder_clean = note.folder.trim_matches('/').replace(' ', "-");
     let target_dir = format!("{root}/{folder_clean}");
-    client.ensure_dir(&target_dir, &mut cache).await?;
+
+    let file_path = if !note.webdav_path.is_empty()
+        && note.webdav_path.starts_with(&format!("{root}/"))
+        && note.webdav_path.ends_with(".md")
+    {
+        if let Some(parent_dir) = note.webdav_path.rsplit_once('/').map(|(p, _)| p) {
+            client.ensure_dir(parent_dir, &mut cache).await?;
+        }
+        note.webdav_path.clone()
+    } else {
+        client.ensure_dir(&target_dir, &mut cache).await?;
+        format!("{target_dir}/{}.md", note.id)
+    };
+
+    let id_json = serde_json::to_string(&note.id).unwrap_or_else(|_| format!("\"{}\"", note.id));
+    let title_json =
+        serde_json::to_string(&note.title).unwrap_or_else(|_| format!("\"{}\"", note.title.replace('"', "\\\"")));
+    let folder_json =
+        serde_json::to_string(&note.folder).unwrap_or_else(|_| format!("\"{}\"", note.folder));
+    let tags_json = serde_json::to_string(&note.tags).unwrap_or_else(|_| format!("{:?}", note.tags));
+    let updated_json =
+        serde_json::to_string(&note.updated_at).unwrap_or_else(|_| format!("\"{}\"", note.updated_at));
 
     let frontmatter = format!(
-        "---\nid: \"{}\"\ntitle: \"{}\"\nfolder: \"{}\"\ntags: {:?}\nupdated_at: \"{}\"\n---\n\n{}",
-        note.id,
-        note.title.replace('"', "\\\""),
-        note.folder,
-        note.tags,
-        note.updated_at,
+        "---\nid: {id_json}\ntitle: {title_json}\nfolder: {folder_json}\ntags: {tags_json}\nupdated_at: {updated_json}\n---\n\n{}",
         note.content_html
     );
 
-    let file_path = format!("{target_dir}/{}.md", note.id);
     client
         .upload_bytes(frontmatter.into_bytes(), &file_path)
         .await?;
@@ -260,11 +288,30 @@ async fn upload_on_my_mac_notes_to_webdav(
     root: &str,
 ) -> Result<(), String> {
     let mut dir_cache = HashSet::new();
+    let mut existing_files_by_dir: std::collections::HashMap<String, HashSet<String>> =
+        std::collections::HashMap::new();
+    let mut uploaded_assets: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let assets_dir = format!("{}/_assets", root.trim_matches('/'));
+    let media_re = regex::Regex::new(r#"zilog-media://localhost/apple/([^"'\s>]+)"#)
+        .map_err(|e| e.to_string())?;
 
     for item in imported.iter().filter(|n| n.account_type == "On My Mac") {
         let folder_slug = format!("On-My-Mac/{}", item.folder.replace(' ', "-"));
         let target_dir = format!("{root}/{folder_slug}");
         client.ensure_dir(&target_dir, &mut dir_cache).await?;
+
+        if !existing_files_by_dir.contains_key(&target_dir) {
+            let existing_names: HashSet<String> = match client.list_dir(&target_dir).await {
+                Ok(entries) => entries
+                    .into_iter()
+                    .filter(|e| !e.is_dir && e.name.ends_with(".md"))
+                    .map(|e| e.name)
+                    .collect(),
+                Err(_) => HashSet::new(),
+            };
+            existing_files_by_dir.insert(target_dir.clone(), existing_names);
+        }
 
         let safe_slug: String = item
             .title
@@ -277,6 +324,64 @@ async fn upload_on_my_mac_notes_to_webdav(
             safe_slug.trim_matches('-').chars().take(60).collect()
         };
 
+        let file_name = format!("{file_stem}.md");
+        if existing_files_by_dir
+            .get(&target_dir)
+            .is_some_and(|names| names.contains(&file_name))
+        {
+            // Already migrated/present on WebDAV: skip reading attachments from disk and re-uploading
+            continue;
+        }
+
+        let mut synced_html = item.body_html.clone();
+        for cap in media_re.captures_iter(&item.body_html) {
+            let full_src = cap[0].to_string();
+            if let Some(dav_src) = uploaded_assets.get(&full_src) {
+                synced_html = synced_html.replace(&full_src, dav_src);
+                continue;
+            }
+            let decoded = urlencoding::decode(&cap[1])
+                .map(|s| s.into_owned())
+                .unwrap_or_default();
+            let rel_path = std::path::Path::new(&decoded);
+            let has_parent = rel_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir));
+            if decoded.is_empty() || has_parent {
+                continue;
+            }
+            if let Some(bytes) = dirs::home_dir().and_then(|home| {
+                let full = home
+                    .join("Library/Group Containers/group.com.apple.notes")
+                    .join(rel_path);
+                std::fs::read(full).ok()
+            }) {
+                let base_name = rel_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("image.png");
+                let safe_name = format!(
+                    "{}_{}",
+                    uploaded_assets.len(),
+                    base_name
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+                        .collect::<String>()
+                );
+                if client.ensure_dir(&assets_dir, &mut dir_cache).await.is_ok() {
+                    let dav_rel = format!("{assets_dir}/{safe_name}");
+                    if client.upload_bytes(bytes, &dav_rel).await.is_ok() {
+                        let dav_src = format!(
+                            "zilog-media://localhost/webdav/{}",
+                            urlencoding::encode(&dav_rel)
+                        );
+                        synced_html = synced_html.replace(&full_src, &dav_src);
+                        uploaded_assets.insert(full_src, dav_src);
+                    }
+                }
+            }
+        }
+
         let payload = format!(
             "---\nid: \"{}\"\ntitle: \"{}\"\nfolder: \"{}\"\ntags: {:?}\ncreated_at: \"{}\"\nupdated_at: \"{}\"\n---\n\n{}",
             file_stem,
@@ -285,7 +390,7 @@ async fn upload_on_my_mac_notes_to_webdav(
             item.tags,
             item.created_at,
             item.updated_at,
-            item.body_html
+            synced_html
         );
         let rel_path = format!("{target_dir}/{file_stem}.md");
         if let Err(e) = client.upload_bytes(payload.into_bytes(), &rel_path).await {
@@ -375,6 +480,195 @@ fn build_media_response(status: u16, content_type: &str, body: Vec<u8>) -> tauri
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ShareBlogResult {
+    pub id: String,
+    pub url: String,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ShareBlogAssetPayload {
+    name: String,
+    mime_type: String,
+    data_base64: String,
+}
+
+#[tauri::command]
+async fn share_note_to_blog(
+    base_url: String,
+    username: String,
+    password: String,
+    allow_insecure: bool,
+    title: String,
+    folder: String,
+    tags: Vec<String>,
+    content_html: String,
+    expires_in_seconds: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<ShareBlogResult, String> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
+    let parsed_url = reqwest::Url::parse(base_url.trim())
+        .map_err(|e| format!("Invalid Zilog Cloud URL: {e}"))?;
+    let origin = format!(
+        "{}://{}{}",
+        parsed_url.scheme(),
+        parsed_url.host_str().ok_or("Missing host in URL")?,
+        parsed_url
+            .port()
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default()
+    );
+
+    let mut rewritten_html = content_html.clone();
+    let mut assets: Vec<ShareBlogAssetPayload> = Vec::new();
+    let mut seen_srcs = std::collections::HashSet::new();
+
+    let media_re = regex::Regex::new(r#"zilog-media://localhost/(apple|webdav)/([^"'\s>]+)"#)
+        .map_err(|e| e.to_string())?;
+
+    let (client_opt, resolved_root) = {
+        let c = state.client.lock().unwrap().clone();
+        let r = state.resolved_root.lock().unwrap().clone();
+        (c, r)
+    };
+
+    // Prefer lightweight WebDAV individual PUT uploads so POST /api/blog/share stays tiny (<10 KB)
+    let temp_dav_client = if client_opt.is_some() {
+        client_opt
+    } else {
+        WebDavClient::new(&base_url, &username, &password, allow_insecure).ok()
+    };
+    let mut dir_cache = std::collections::HashSet::new();
+    let assets_dir = format!("{}/.zilog-notes/_assets", "");
+    let _ = assets_dir;
+    let target_assets_dir = format!("{}/_assets", resolved_root.trim_matches('/'));
+
+    for cap in media_re.captures_iter(&content_html) {
+        let full_src = cap[0].to_string();
+        if !seen_srcs.insert(full_src.clone()) {
+            continue;
+        }
+        let kind = &cap[1];
+        let raw_rel = &cap[2];
+        let decoded = urlencoding::decode(raw_rel)
+            .map(|s| s.into_owned())
+            .unwrap_or_default();
+
+        if kind == "webdav" {
+            // Already on the server inside Documents/ — just reference via __DAV_ASSET__/!
+            let clean_rel = decoded.trim_start_matches('/');
+            rewritten_html = rewritten_html.replace(&full_src, &format!("__DAV_ASSET__/{clean_rel}"));
+            continue;
+        }
+
+        if kind == "apple" {
+            let rel_path = std::path::Path::new(&decoded);
+            let has_parent = rel_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir));
+            if !decoded.is_empty() && !has_parent {
+                if let Some(bytes) = dirs::home_dir().and_then(|home| {
+                    let full = home
+                        .join("Library/Group Containers/group.com.apple.notes")
+                        .join(rel_path);
+                    std::fs::read(full).ok()
+                }) {
+                    let base_name = rel_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image.png");
+                    let safe_name = format!(
+                        "{}_{}",
+                        seen_srcs.len(),
+                        base_name
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+                            .collect::<String>()
+                    );
+
+                    // Upload single image file via WebDAV PUT (lightweight, no 413 JSON limit)
+                    let mut uploaded_via_dav = false;
+                    if let Some(ref dav) = temp_dav_client {
+                        if dav.ensure_dir(&target_assets_dir, &mut dir_cache).await.is_ok() {
+                            let dav_rel = format!("{target_assets_dir}/{safe_name}");
+                            if dav.upload_bytes(bytes.clone(), &dav_rel).await.is_ok() {
+                                rewritten_html = rewritten_html
+                                    .replace(&full_src, &format!("__DAV_ASSET__/{dav_rel}"));
+                                uploaded_via_dav = true;
+                            }
+                        }
+                    }
+
+                    if !uploaded_via_dav {
+                        let mime = mime_type_from_path(&decoded).to_string();
+                        let b64 = BASE64.encode(&bytes);
+                        rewritten_html = rewritten_html
+                            .replace(&full_src, &format!("__BLOG_ASSET__/{safe_name}"));
+                        assets.push(ShareBlogAssetPayload {
+                            name: safe_name,
+                            mime_type: mime,
+                            data_base64: b64,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let http = reqwest::Client::builder()
+        .danger_accept_invalid_certs(allow_insecure)
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let payload = serde_json::json!({
+        "title": title,
+        "folder": folder,
+        "tags": tags,
+        "content_html": rewritten_html,
+        "expires_in_seconds": expires_in_seconds,
+        "assets": assets,
+    });
+
+    let body_json = serde_json::to_string(&payload)
+        .map_err(|e| format!("Failed serializing payload: {e}"))?;
+
+    let share_endpoint = format!("{origin}/api/blog/share");
+    let resp = http
+        .post(&share_endpoint)
+        .basic_auth(username.trim(), Some(&password))
+        .header("Content-Type", "application/json")
+        .body(body_json)
+        .send()
+        .await
+        .map_err(|e| format!("Failed connecting to Zilog Cloud: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("Share failed (HTTP {status}): {body}"));
+    }
+
+    let resp_text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed reading response from Zilog Cloud: {e}"))?;
+    let json_resp: serde_json::Value = serde_json::from_str(&resp_text)
+        .map_err(|e| format!("Invalid response from Zilog Cloud: {e}"))?;
+
+    let id = json_resp["id"].as_str().unwrap_or_default().to_string();
+    let path = json_resp["path"].as_str().unwrap_or_default().to_string();
+    let expires_at = json_resp["expires_at"].as_str().map(|s| s.to_string());
+
+    Ok(ShareBlogResult {
+        id,
+        url: format!("{origin}{path}"),
+        expires_at,
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -455,7 +749,8 @@ pub fn run() {
             save_note_to_webdav,
             delete_note_from_webdav,
             sync_from_apple_notes,
-            load_apple_notes_on_startup
+            load_apple_notes_on_startup,
+            share_note_to_blog
         ])
         .run(tauri::generate_context!())
         .expect("error while running Zilog-Notes");

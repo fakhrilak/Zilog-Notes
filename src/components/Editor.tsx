@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from "react";
+import React, { useState, useMemo, useEffect, useRef } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
 import { Extension } from "@tiptap/core";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
@@ -41,6 +41,7 @@ import {
   Minus,
   Highlighter,
   ShieldCheck,
+  Hand,
 } from "lucide-react";
 
 interface NoteEditorProps {
@@ -113,6 +114,16 @@ export const NoteEditor: React.FC<NoteEditorProps> = ({
     x: number;
     y: number;
   } | null>(null);
+  const [isPanMode, setIsPanMode] = useState<boolean>(false);
+  const [isSpacePanning, setIsSpacePanning] = useState<boolean>(false);
+  const [isDraggingPan, setIsDraggingPan] = useState<boolean>(false);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+  const panStartRef = useRef<{
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
 
   const aliasExtension = useMemo(
     () => createAliasHighlightExtension(aliases),
@@ -176,6 +187,64 @@ export const NoteEditor: React.FC<NoteEditorProps> = ({
       editor.commands.setContent(content, { emitUpdate: false });
     }
   }, [content, editor]);
+
+  const isPanReady = isPanMode || isSpacePanning;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && isPanMode) {
+        setIsPanMode(false);
+        return;
+      }
+      if (e.code === "Space" && !e.repeat) {
+        const active = document.activeElement as HTMLElement | null;
+        const isTypingTarget =
+          editor?.isFocused ||
+          active?.tagName === "INPUT" ||
+          active?.tagName === "TEXTAREA" ||
+          active?.isContentEditable;
+        if (!isTypingTarget) {
+          e.preventDefault();
+          setIsSpacePanning(true);
+        }
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") {
+        setIsSpacePanning(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [editor, isPanMode]);
+
+  useEffect(() => {
+    if (!isDraggingPan) return;
+    document.body.style.cursor = "grabbing";
+    const onMouseMove = (e: MouseEvent) => {
+      const el = canvasRef.current;
+      const start = panStartRef.current;
+      if (!el || !start) return;
+      el.scrollLeft = start.scrollLeft - (e.clientX - start.startX);
+      el.scrollTop = start.scrollTop - (e.clientY - start.startY);
+    };
+    const onMouseUp = () => {
+      panStartRef.current = null;
+      setIsDraggingPan(false);
+      document.body.style.cursor = "";
+    };
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      document.body.style.cursor = "";
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, [isDraggingPan]);
 
   const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -474,23 +543,59 @@ export const NoteEditor: React.FC<NoteEditorProps> = ({
         >
           <Minus className="w-3.5 h-3.5" />
         </button>
+
+        <div className="w-px h-4 bg-white/10 mx-1" />
+
+        <button
+          type="button"
+          onClick={() => setIsPanMode((prev) => !prev)}
+          className={btnClass(isPanMode)}
+          title="Hand Tool / Pan Canvas (or Middle-Click / Space outside text)"
+        >
+          <Hand className="w-3.5 h-3.5" />
+        </button>
       </div>
 
       {/* EDITOR CANVAS */}
       <div
+        ref={canvasRef}
+        onMouseDown={(e) => {
+          const isMiddleClick = e.button === 1;
+          if (!isPanReady && !isMiddleClick) return;
+          if (e.button !== 0 && !isMiddleClick) return;
+          const el = canvasRef.current;
+          if (!el) return;
+          e.preventDefault();
+          panStartRef.current = {
+            startX: e.clientX,
+            startY: e.clientY,
+            scrollLeft: el.scrollLeft,
+            scrollTop: el.scrollTop,
+          };
+          setIsDraggingPan(true);
+        }}
         onClick={(e) => {
+          if (isPanReady || isDraggingPan) return;
           if (!editor) return;
           const target = e.target as HTMLElement;
           if (!target.closest(".ProseMirror")) {
             editor.commands.focus("end");
           }
         }}
-        className="flex-1 overflow-y-auto px-8 py-5 cursor-text"
+        className={`flex-1 overflow-auto px-8 py-5 ${
+          isDraggingPan
+            ? "cursor-grabbing select-none [&_.ProseMirror]:pointer-events-none"
+            : isPanReady
+              ? "cursor-grab select-none [&_.ProseMirror]:pointer-events-none"
+              : "cursor-text"
+        }`}
       >
         <TableControls editor={editor} />
         <EditorContent
           editor={editor}
-          className="prose prose-invert max-w-none min-h-full focus:outline-none select-text"
+          className={`prose prose-invert max-w-none min-h-full focus:outline-none ${
+            isPanReady || isDraggingPan ? "select-none" : "select-text"
+          }`}
         />
       </div>
     </div>

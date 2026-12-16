@@ -39,12 +39,14 @@ export interface ReaderAppearance {
 
 export interface WebDavSettings {
   base_url: string;
+  public_url?: string;
   username: string;
   password: string;
   root_folder: string;
   allow_insecure: boolean;
   save_local: boolean;
   save_webdav: boolean;
+  apple_notes_migrated: boolean;
   credential_aliases: CredentialAlias[];
   appearance: ReaderAppearance;
 }
