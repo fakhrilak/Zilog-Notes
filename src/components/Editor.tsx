@@ -1,9 +1,10 @@
 import React, { useState, useMemo, useEffect, useRef } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
 import { Extension } from "@tiptap/core";
-import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { NodeSelection, Plugin, PluginKey, TextSelection } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import StarterKit from "@tiptap/starter-kit";
+import CodeBlock from "@tiptap/extension-code-block";
 import Underline from "@tiptap/extension-underline";
 import TextAlign from "@tiptap/extension-text-align";
 import Link from "@tiptap/extension-link";
@@ -102,6 +103,92 @@ function createAliasHighlightExtension(aliases: CredentialAlias[]) {
   });
 }
 
+/**
+ * Code block yang menggabungkan semua blok terpilih menjadi SATU blok terminal.
+ * Command bawaan Tiptap mengubah tiap paragraf menjadi <pre> terpisah, sehingga
+ * tampak ada jarak/spasi antar baris (dan hasil copy punya baris kosong).
+ */
+const JoinedCodeBlock = CodeBlock.extend({
+  addCommands() {
+    return {
+      ...this.parent?.(),
+      toggleCodeBlock:
+        (attributes) =>
+        ({ state, dispatch }) => {
+          const { schema, selection, doc } = state;
+          const codeBlockType = schema.nodes.codeBlock;
+          const paragraphType = schema.nodes.paragraph;
+          if (!codeBlockType || !paragraphType) return false;
+
+          const { $from, $to } = selection;
+
+          const replaceCodeBlockWithParagraphs = (
+            startPos: number,
+            node: typeof $from.parent
+          ) => {
+            const lines = node.textContent.split("\n");
+            const paragraphs = lines.map((line) =>
+              paragraphType.create(null, line.length ? schema.text(line) : null)
+            );
+            const tr = state.tr.replaceWith(
+              startPos,
+              startPos + node.nodeSize,
+              paragraphs
+            );
+            const totalSize = paragraphs.reduce((sum, p) => sum + p.nodeSize, 0);
+            const endPos = startPos + totalSize;
+            const cursorPos = Math.max(
+              1,
+              Math.min(endPos - 1, tr.doc.content.size - 1)
+            );
+            tr.setSelection(TextSelection.near(tr.doc.resolve(cursorPos), -1));
+            if (dispatch) dispatch(tr.scrollIntoView());
+            return true;
+          };
+
+          // Selection berupa NodeSelection tepat pada code block
+          if (
+            selection instanceof NodeSelection &&
+            selection.node.type === codeBlockType
+          ) {
+            return replaceCodeBlockWithParagraphs(selection.from, selection.node);
+          }
+
+          // Cursor/seleksi berada di dalam code block -> ubah balik ke paragraf per baris
+          for (let depth = $from.depth; depth > 0; depth--) {
+            if ($from.node(depth).type === codeBlockType) {
+              return replaceCodeBlockWithParagraphs(
+                $from.before(depth),
+                $from.node(depth)
+              );
+            }
+          }
+
+          // Ambil seluruh blok level-atas yang tersentuh seleksi
+          const startPos = $from.depth >= 1 ? $from.before(1) : $from.pos;
+          const endPos = $to.depth >= 1 ? $to.after(1) : $to.pos;
+          if (startPos >= endPos) return false;
+
+          const text = doc.textBetween(startPos, endPos, "\n", (leaf) =>
+            leaf.type.name === "hardBreak" ? "\n" : ""
+          );
+          const codeNode = codeBlockType.create(
+            attributes ?? null,
+            text.length > 0 ? schema.text(text) : null
+          );
+          const tr = state.tr.replaceWith(startPos, endPos, codeNode);
+          const cursorPos = Math.max(
+            1,
+            Math.min(startPos + 1 + text.length, tr.doc.content.size - 1)
+          );
+          tr.setSelection(TextSelection.near(tr.doc.resolve(cursorPos), -1));
+          if (dispatch) dispatch(tr.scrollIntoView());
+          return true;
+        },
+    };
+  },
+});
+
 export const NoteEditor: React.FC<NoteEditorProps> = ({
   content,
   aliases,
@@ -135,7 +222,9 @@ export const NoteEditor: React.FC<NoteEditorProps> = ({
       extensions: [
         StarterKit.configure({
           heading: { levels: [1, 2, 3] },
+          codeBlock: false,
         }),
+        JoinedCodeBlock,
         Underline,
         TextStyle,
         Color,
@@ -174,6 +263,13 @@ export const NoteEditor: React.FC<NoteEditorProps> = ({
       ],
       content,
       autofocus: content === "<p></p>" ? "end" : false,
+      editorProps: {
+        // Copy teks polos: satu newline per baris/paragraf (bukan "\n\n")
+        clipboardTextSerializer: (slice) =>
+          slice.content.textBetween(0, slice.content.size, "\n", (leaf) =>
+            leaf.type.name === "hardBreak" ? "\n" : ""
+          ),
+      },
       onUpdate: ({ editor }) => {
         onChange(editor.getHTML());
       },
@@ -265,22 +361,39 @@ export const NoteEditor: React.FC<NoteEditorProps> = ({
     editor.chain().focus().extendMarkRange("link").setLink({ href: url }).run();
   };
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handleMouseOver = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
     const badge = target?.closest(".credential-alias-badge") as HTMLElement | null;
-    if (badge) {
-      const aliasName = badge.getAttribute("data-alias") || "";
-      const secretVal = badge.getAttribute("data-secret") || "";
-      const rect = badge.getBoundingClientRect();
-      setHoveredAlias({
+    if (!badge) return;
+    const aliasName = badge.getAttribute("data-alias") || "";
+    const secretVal = badge.getAttribute("data-secret") || "";
+    const rect = badge.getBoundingClientRect();
+    setHoveredAlias((prev) => {
+      if (
+        prev &&
+        prev.alias === aliasName &&
+        prev.secret === secretVal &&
+        Math.abs(prev.x - rect.left) < 1 &&
+        Math.abs(prev.y - (rect.top - 8)) < 1
+      ) {
+        return prev;
+      }
+      return {
         alias: aliasName,
         secret: secretVal,
         x: rect.left,
         y: rect.top - 8,
-      });
-    } else if (hoveredAlias) {
-      setHoveredAlias(null);
-    }
+      };
+    });
+  };
+
+  const handleMouseOut = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    const badge = target?.closest(".credential-alias-badge");
+    if (!badge) return;
+    const related = e.relatedTarget as Node | null;
+    if (related && badge.contains(related)) return;
+    setHoveredAlias(null);
   };
 
   const btnClass = (active: boolean) =>
@@ -292,7 +405,8 @@ export const NoteEditor: React.FC<NoteEditorProps> = ({
 
   return (
     <div
-      onMouseMove={handleMouseMove}
+      onMouseOver={handleMouseOver}
+      onMouseOut={handleMouseOut}
       onMouseLeave={() => setHoveredAlias(null)}
       className="flex flex-col h-full bg-[#1C1C1E] text-[#EBEBF0] relative"
     >
@@ -561,24 +675,30 @@ export const NoteEditor: React.FC<NoteEditorProps> = ({
         ref={canvasRef}
         onMouseDown={(e) => {
           const isMiddleClick = e.button === 1;
-          if (!isPanReady && !isMiddleClick) return;
-          if (e.button !== 0 && !isMiddleClick) return;
-          const el = canvasRef.current;
-          if (!el) return;
-          e.preventDefault();
-          panStartRef.current = {
-            startX: e.clientX,
-            startY: e.clientY,
-            scrollLeft: el.scrollLeft,
-            scrollTop: el.scrollTop,
-          };
-          setIsDraggingPan(true);
-        }}
-        onClick={(e) => {
-          if (isPanReady || isDraggingPan) return;
-          if (!editor) return;
-          const target = e.target as HTMLElement;
-          if (!target.closest(".ProseMirror")) {
+          if (isPanReady || isMiddleClick) {
+            if (e.button !== 0 && !isMiddleClick) return;
+            const el = canvasRef.current;
+            if (!el) return;
+            e.preventDefault();
+            panStartRef.current = {
+              startX: e.clientX,
+              startY: e.clientY,
+              scrollLeft: el.scrollLeft,
+              scrollTop: el.scrollTop,
+            };
+            setIsDraggingPan(true);
+            return;
+          }
+          if (e.button !== 0 || !editor) return;
+          const target = e.target as HTMLElement | null;
+          if (!target) return;
+          // Jangan pernah reset seleksi saat drag-select berakhir di padding;
+          // hanya fokus ke akhir saat benar-benar klik area kosong di luar konten.
+          if (
+            !target.closest(".ProseMirror") &&
+            !target.closest("button, input, select, textarea, label, a")
+          ) {
+            e.preventDefault();
             editor.commands.focus("end");
           }
         }}

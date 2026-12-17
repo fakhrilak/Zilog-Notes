@@ -155,6 +155,7 @@ async fn load_notes_from_webdav(state: State<'_, AppState>) -> Result<Vec<NoteIt
     };
 
     let mut loaded_notes = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
     let mut dirs_to_scan = vec![root.clone()];
 
     while let Some(current_dir) = dirs_to_scan.pop() {
@@ -181,7 +182,10 @@ async fn load_notes_from_webdav(state: State<'_, AppState>) -> Result<Vec<NoteIt
                         } else {
                             folder_name
                         };
-                        loaded_notes.push(parse_markdown_note(&text, &entry.path, &folder_label));
+                        let note = parse_markdown_note(&text, &entry.path, &folder_label);
+                        if seen_ids.insert(note.id.clone()) {
+                            loaded_notes.push(note);
+                        }
                     }
                 }
             }

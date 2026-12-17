@@ -47,6 +47,8 @@ input, textarea {
   outline: none !important;
   caret-color: #ffffff;
   cursor: text;
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 .ProseMirror p,

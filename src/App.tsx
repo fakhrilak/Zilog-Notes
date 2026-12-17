@@ -56,6 +56,7 @@ const DEFAULT_WEBDAV: WebDavSettings = {
   apple_notes_migrated: false,
   credential_aliases: [
     { id: "sample-alias-1", alias: "{{SERVER_IP_01}}", secret: "10.254.201.21" },
+    { id: "alias-bankmandiri", alias: "zilog.zil", secret: "corp.bankmandiri.co.id" },
   ],
   appearance: DEFAULT_APPEARANCE,
 };
